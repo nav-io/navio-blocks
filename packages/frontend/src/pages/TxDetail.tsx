@@ -281,7 +281,7 @@ export default function TxDetail() {
                 Confirmations
               </p>
               <span className="font-mono text-sm text-white">
-                {formatNumber(tx.block_height)}
+                {formatNumber(tx.confirmations)}
               </span>
             </div>
             <div>
