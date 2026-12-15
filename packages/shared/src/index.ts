@@ -141,6 +141,7 @@ export interface Input {
 
 // Transaction with full details
 export interface TransactionDetail extends Transaction {
+  confirmations: number;
   inputs: Input[];
   outputs: Output[];
   naviod_tx?: Record<string, unknown> | null;

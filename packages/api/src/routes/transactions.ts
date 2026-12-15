@@ -1,5 +1,5 @@
 import { FastifyInstance } from 'fastify';
-import { queryOne, queryAll } from '../db.js';
+import { queryOne, queryAll, queryScalar } from '../db.js';
 import { cached } from '../cache.js';
 import type {
   TransactionDetail,
@@ -246,6 +246,7 @@ const txResponseSchema = {
   properties: {
     txid: { type: 'string' },
     block_height: { type: 'integer' },
+    confirmations: { type: 'integer' },
     tx_index: { type: 'integer' },
     version: { type: 'integer' },
     size: { type: 'integer' },
@@ -973,8 +974,11 @@ export default async function transactionsRoutes(app: FastifyInstance) {
       };
     });
 
+    const tipHeight = queryScalar<number>('SELECT COALESCE(MAX(height), 0) FROM blocks');
+
     const detail: TransactionDetail = {
       ...tx,
+      confirmations: Math.max(0, tipHeight - tx.block_height + 1),
       inputs: normalizedInputs,
       outputs: outputRows.map((row) => {
         const out = toOutput(row);
