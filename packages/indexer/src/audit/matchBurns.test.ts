@@ -3,7 +3,7 @@
  * Run: npm -w packages/indexer test   (tsx, no framework — throws on failure)
  */
 import assert from "node:assert/strict";
-import { matchPayoutsToBurns } from "./matchBurns.js";
+import { matchPayoutsToBurns, BURN_CLOCK_SLACK_SEC } from "./matchBurns.js";
 
 let passed = 0;
 function check(name: string, fn: () => void) {
@@ -194,6 +194,63 @@ check("fully reconciled: settled == burned, nothing awaiting or unmatched", () =
   assert.equal(r.awaitingSat, 0n);
   assert.equal(r.unmatchedPayoutSat, 0n);
   assert.equal(r.unmatchedPayoutCount, 0);
+});
+
+check("a new unpaid burn cannot let an old payout steal another payout's burn", () => {
+  // Shape of the 2026-12-18 false alarm: an old batch payout (100 + 24.39654599)
+  // went "unreconciled" while a fresh burn sat unpaid. Here the fresh 5-burn
+  // lets old payout X re-match as {100, 5} instead of its real {60, 45}, which
+  // strips the old batch of its 100 burn. Payouts cannot settle future burns.
+  const DAY = 86_400;
+  const NAV = 100_000_000n;
+  const payouts = [
+    { spend_tx_hash: "x", block_height: 5, net_sat: 105n * NAV, fee_sat: 0n, timestamp: 5 * DAY },
+    { spend_tx_hash: "batch", block_height: 10, net_sat: 124n * NAV, fee_sat: 0n, timestamp: 10 * DAY },
+  ];
+  const burns = [
+    { amount_sat: 60n * NAV, timestamp: 4 * DAY },
+    { amount_sat: 45n * NAV, timestamp: 4 * DAY },
+    { amount_sat: 100n * NAV, timestamp: 9 * DAY },
+    { amount_sat: 24n * NAV, timestamp: 9 * DAY },
+    { amount_sat: 5n * NAV, timestamp: 60 * DAY, tx_hash: "fresh" }, // burned, not yet paid
+  ];
+  const r = matchPayoutsToBurns(payouts, burns);
+  assert.equal(r.unmatchedPayoutCount, 0, "both payouts reconcile");
+  assert.equal(r.awaitingSat, 5n * NAV, "only the fresh burn awaits");
+  assert.deepEqual(r.awaitingBurns.map((b) => b.tx_hash), ["fresh"]);
+
+  // Without timestamps (legacy callers) the matcher is unconstrained — and
+  // shows the original failure, documenting why timestamps are passed.
+  const legacy = matchPayoutsToBurns(
+    payouts.map(({ timestamp: _t, ...p }) => p),
+    burns
+  );
+  assert.equal(legacy.unmatchedPayoutCount, 1);
+  assert.equal(legacy.payouts.find((p) => !p.matched)?.spend_tx_hash, "batch");
+});
+
+check("payout may settle a burn up to the clock slack after its block", () => {
+  const r = matchPayoutsToBurns(
+    [{ spend_tx_hash: "a", block_height: 1, net_sat: 1_050_000n, fee_sat: 0n, timestamp: 1_000 }],
+    [{ amount_sat: 1_050_000n, timestamp: 1_000 + BURN_CLOCK_SLACK_SEC }]
+  );
+  assert.equal(r.payouts[0].matched, true);
+  const late = matchPayoutsToBurns(
+    [{ spend_tx_hash: "a", block_height: 1, net_sat: 1_050_000n, fee_sat: 0n, timestamp: 1_000 }],
+    [{ amount_sat: 1_050_000n, timestamp: 1_001 + BURN_CLOCK_SLACK_SEC }]
+  );
+  assert.equal(late.payouts[0].matched, false);
+});
+
+check("equal-amount burns: payout takes the most recent one before it", () => {
+  const r = matchPayoutsToBurns(
+    [{ spend_tx_hash: "a", block_height: 1, net_sat: 100n, fee_sat: 0n, timestamp: 1_000_000 }],
+    [
+      { amount_sat: 100n, timestamp: 10, tx_hash: "old" },
+      { amount_sat: 100n, timestamp: 999_000, tx_hash: "recent" },
+    ]
+  );
+  assert.deepEqual(r.awaitingBurns.map((b) => b.tx_hash), ["old"]);
 });
 
 check("empty inputs are safe", () => {

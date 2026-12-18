@@ -177,6 +177,7 @@ export async function syncNavioAuditWallet(
     // (co-funded inputs vs. multi-recipient batching), which the matcher's
     // symmetric window absorbs. Feed EVERY owned spend as a payout candidate.
     const feeByTxid = queries.feeSatByTxid();
+    const blockTs = queries.blockTimestampsByHeight();
     const payoutFlows: PayoutFlow[] = [...spentBySpendTx.entries()]
       .map(([hash, e]) => {
         const fee = feeByTxid.get(hash) ?? 0n;
@@ -186,6 +187,8 @@ export async function syncNavioAuditWallet(
           net_sat: e.inputs - e.changeOut - fee,
           fee_sat: fee,
           createsStake: stakeTxids.has(hash),
+          // Block time lets the matcher refuse burns made after the payout.
+          timestamp: blockTs.get(e.block),
         };
       })
       .filter((r) => r.net_sat > 0n);

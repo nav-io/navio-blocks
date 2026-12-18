@@ -19,6 +19,12 @@ export interface PayoutFlow {
    * stakes unmatched (to be classified as stakes, not payouts).
    */
   createsStake?: boolean;
+  /**
+   * Unix time (seconds) of the block that mined this payout. When set, the
+   * payout may only settle burns made before it (plus BURN_CLOCK_SLACK_SEC): a
+   * payout cannot pay a burn that had not happened yet. Omitted = unconstrained.
+   */
+  timestamp?: number;
 }
 
 /** A wNAV→Navio burn — an amount the bridge must deliver on Navio 1:1. */
@@ -68,6 +74,16 @@ export interface MatchBurnsResult {
 const MAX_BATCH = 8;
 
 /**
+ * How far a burn may postdate the payout block that settles it. The watchtower
+ * pays minutes after a burn, so in principle this is just clock skew — but on
+ * launch day (2026-07-02, blocks 965–1080) a few ~0.01 NAV test payouts went
+ * out up to ~4.4h before the dust burns they reconcile against. 6h keeps those
+ * reconciled while still stopping old payouts from claiming burns made days or
+ * months later (the cause of the e4468a02 / 124.3965 false "unreconciled").
+ */
+export const BURN_CLOCK_SLACK_SEC = 6 * 60 * 60;
+
+/**
  * Reconcile audit-wallet payout outflows against wNAV burns for penny-exact
  * "distributed" totals.
  *
@@ -89,6 +105,13 @@ const MAX_BATCH = 8;
  * Matching is greedy by batch size: every payout first tries to settle a single
  * burn, then leftovers try pairs, triples, … up to MAX_BATCH. Singles therefore
  * claim their burns before a larger batch can absorb them.
+ *
+ * Causality: a payout with a `timestamp` only considers burns made before it,
+ * and among equal-amount burns prefers the most recent one before it (the burn
+ * the watchtower most plausibly just paid). Without this, amount-only matching
+ * over many identical burns (e.g. dozens of 100 wNAV) lets a new payout steal
+ * an old burn that an old batch payout needed, flagging that old payout as
+ * "unreconciled" and double-counting its burns as "awaiting".
  */
 export function matchPayoutsToBurns(
   payoutsIn: PayoutFlow[],
@@ -99,6 +122,7 @@ export function matchPayoutsToBurns(
   const payouts = [...payoutsIn].sort((a, b) => a.block_height - b.block_height);
   const burnObjs = [...burnsIn].sort((a, b) => a.timestamp - b.timestamp);
   const burns = burnObjs.map((b) => b.amount_sat);
+  const burnTs = burnObjs.map((b) => b.timestamp);
   const consumed = new Array<boolean>(burns.length).fill(false);
 
   const settled = new Map<string, bigint>(); // spend_tx_hash -> delivered sat
@@ -116,7 +140,11 @@ export function matchPayoutsToBurns(
           if (!!p.createsStake !== stakePhase) continue;
           const tol = exact ? 0n : p.fee_sat;
           const lo = p.net_sat - tol > 0n ? p.net_sat - tol : 1n;
-          const picked = findSubset(burns, consumed, lo, p.net_sat + tol, size);
+          const maxTs =
+            p.timestamp !== undefined && p.timestamp > 0
+              ? p.timestamp + BURN_CLOCK_SLACK_SEC
+              : Infinity;
+          const picked = findSubset(burns, burnTs, consumed, maxTs, lo, p.net_sat + tol, size);
           if (picked) {
             let sum = 0n;
             for (const j of picked) {
@@ -174,23 +202,31 @@ export function matchPayoutsToBurns(
 }
 
 /**
- * Find exactly `size` unconsumed burns whose sum lands in [lo, hi]. Prefers the
- * subset whose sum is closest to the window centre. Returns the chosen indices,
+ * Find exactly `size` unconsumed burns made at or before `maxTs` whose sum lands
+ * in [lo, hi]. Prefers the subset whose sum is closest to the window centre;
+ * among equally close subsets, the one built from the most recent burns.
+ * Returns the chosen indices,
  * or null if none fits. Candidates are sorted descending with branch-and-bound
  * pruning (overshoot above `hi`, and unreachable-`lo` cutoff) so the search
  * stays cheap even at MAX_BATCH.
  */
 function findSubset(
   burns: bigint[],
+  burnTs: number[],
   consumed: boolean[],
+  maxTs: number,
   lo: bigint,
   hi: bigint,
   size: number
 ): number[] | null {
-  // Available burn indices, largest first (enables both prunes below).
+  // Available burn indices, largest first (enables both prunes below); equal
+  // amounts newest first, so the first-found (= kept on ties) subset uses the
+  // burns closest before the payout.
   const cand: number[] = [];
-  for (let j = 0; j < burns.length; j++) if (!consumed[j]) cand.push(j);
-  cand.sort((a, b) => (burns[b] > burns[a] ? 1 : burns[b] < burns[a] ? -1 : 0));
+  for (let j = 0; j < burns.length; j++) if (!consumed[j] && burnTs[j] <= maxTs) cand.push(j);
+  cand.sort((a, b) =>
+    burns[b] > burns[a] ? 1 : burns[b] < burns[a] ? -1 : burnTs[b] - burnTs[a]
+  );
   const m = cand.length;
   const mid = (lo + hi) / 2n;
 

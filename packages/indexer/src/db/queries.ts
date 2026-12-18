@@ -146,6 +146,7 @@ export class Queries {
   private stmtUnstakeTxids;
   private stmtCoinbaseRewardTxids;
   private stmtFeeByTxid;
+  private stmtBlockTimestamps;
   private stmtInsertP2pmsg;
   private stmtLatestP2pmsg;
   private stmtP2pmsgAtOrBefore;
@@ -438,6 +439,10 @@ export class Queries {
     // Explicit BLSCT network fee per tx: the value of its PAY_FEE output(s).
     // Used to strip the fee out of audit-wallet payout amounts so "distributed"
     // reflects the coin actually delivered to the recipient, not the fee.
+    this.stmtBlockTimestamps = db.prepare(
+      `SELECT height, timestamp FROM blocks WHERE timestamp IS NOT NULL`
+    );
+
     this.stmtFeeByTxid = db.prepare(
       `SELECT txid, COALESCE(SUM(value_sat), 0) AS fee
        FROM outputs WHERE output_type = 'fee' GROUP BY txid`
@@ -739,6 +744,14 @@ export class Queries {
   }
 
   /** Explicit BLSCT network fee (sats) per txid, from PAY_FEE outputs. */
+  /** Block height → block unix timestamp (seconds), for every indexed block. */
+  blockTimestampsByHeight(): Map<number, number> {
+    const rows = this.stmtBlockTimestamps.all() as { height: number; timestamp: number }[];
+    const m = new Map<number, number>();
+    for (const r of rows) m.set(r.height, r.timestamp);
+    return m;
+  }
+
   feeSatByTxid(): Map<string, bigint> {
     const rows = this.stmtFeeByTxid.all() as { txid: string; fee: number | bigint }[];
     const m = new Map<string, bigint>();
